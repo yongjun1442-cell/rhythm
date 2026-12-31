@@ -1,0 +1,320 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1">
+<title>4키 리듬 메이커</title>
+<style>
+*{box-sizing:border-box;margin:0;padding:0}
+body{background:#0e0f1a;color:#eee;font:15px system-ui,sans-serif;height:100dvh;display:flex;justify-content:center;overflow:hidden;user-select:none;-webkit-user-select:none}
+#app{width:100%;max-width:520px;display:flex;flex-direction:column;height:100%}
+#video{width:100%;aspect-ratio:16/9;min-height:200px;max-height:40dvh;background:#000;flex:none}
+#video iframe{width:100%;height:100%;border:0;display:block}
+.bar{display:flex;gap:6px;padding:6px;flex-wrap:wrap;align-items:center;flex:none}
+input[type=text]{flex:1;min-width:0;padding:10px;border-radius:8px;border:1px solid #444;background:#1b1d2e;color:#fff;user-select:text;-webkit-user-select:text}
+button{padding:9px 12px;border:0;border-radius:8px;background:#2d3050;color:#fff;font:inherit;cursor:pointer}
+button.main{background:#6c5ce7}
+button:disabled{opacity:.35}
+label{font-size:12px;color:#aaa;display:flex;gap:4px;align-items:center}
+input[type=range]{width:80px}
+#msg{padding:0 8px 4px;font-size:13px;color:#ffd166;min-height:20px;flex:none}
+#stage{flex:1;min-height:0;position:relative}
+canvas{position:absolute;inset:0;width:100%;height:100%;touch-action:none}
+</style>
+</head>
+<body>
+<div id="app">
+  <div class="bar"><input type="text" id="url" placeholder="유튜브 링크 붙여넣기"><button id="load" class="main">불러오기</button></div>
+  <div id="video"><div id="player"></div></div>
+  <div class="bar">
+    <button id="rec" disabled>● 채보 녹화</button>
+    <button id="play" class="main" disabled>▶ 플레이</button>
+    <button id="stop" disabled>■ 정지</button>
+    <button id="share" disabled>🔗 공유</button>
+  </div>
+  <div class="bar">
+    <label>속도<input type="range" id="speed" min="0.8" max="3" step="0.1" value="1.8"></label>
+    <label>싱크<input type="range" id="offset" min="-300" max="300" step="10" value="0"><span id="offv">0ms</span></label>
+  </div>
+  <div id="msg">유튜브 링크를 넣어주세요.</div>
+  <div id="stage"><canvas id="cv"></canvas></div>
+</div>
+<script>
+const $ = id => document.getElementById(id);
+const KEYS = ['KeyD','KeyF','KeyJ','KeyK'], NAMES = ['D','F','J','K'];
+const COLORS = ['#ff6b9d','#4ecdc4','#4ecdc4','#ff6b9d'];
+const store = { get(k){ try { return localStorage.getItem(k) } catch { return null } },
+                set(k,v){ try { localStorage.setItem(k,v) } catch {} } };
+
+let player, ready = false, apiReady = false, pendingId = null;
+let chart = { id:'', title:'', notes:[] };   // note: [시작ms, 라인, 길이ms]
+let mode = 'idle', live = [], held = [null,null,null,null], down = [0,0,0,0];
+let score = 0, combo = 0, maxCombo = 0, counts = [0,0,0,0], judge = '', judgeAt = 0, started = false;
+let anchorT = 0, anchorP = 0, lastRaw = -1;
+
+const say = t => $('msg').textContent = t;
+const offset = () => +$('offset').value;
+
+function videoId(s){
+  s = s.trim();
+  if (/^[\w-]{11}$/.test(s)) return s;
+  try {
+    const u = new URL(s.startsWith('http') ? s : 'https://' + s);
+    const host = u.hostname.replace(/^(www|m|music)\./,'');
+    let id = null;
+    if (host === 'youtu.be') id = u.pathname.slice(1,12);
+    else if (host === 'youtube.com') id = u.searchParams.get('v') || (u.pathname.match(/^\/(shorts|embed|live)\/([\w-]{11})/)||[])[2];
+    return /^[\w-]{11}$/.test(id||'') ? id : null;
+  } catch { return null }
+}
+
+window.onYouTubeIframeAPIReady = () => { apiReady = true; if (pendingId) loadVideo(pendingId) };
+const tag = document.createElement('script');
+tag.src = 'https://www.youtube.com/iframe_api';
+tag.onerror = () => say('유튜브 플레이어를 불러오지 못했어요.');
+document.head.appendChild(tag);
+
+function loadVideo(id){
+  if (!apiReady) { pendingId = id; return }
+  setMode('idle');
+  ready = false; buttons();
+  if (player) { player.cueVideoById(id); setTimeout(onReady, 600); return }
+  player = new YT.Player('player', {
+    videoId:id,
+    playerVars:{ controls:0, disablekb:1, playsinline:1, rel:0 },
+    events:{ onReady, onStateChange, onError: e => {
+      ready = false; setMode('idle');
+      say([101,150,153].includes(e.data) ? '이 영상은 외부 재생이 안 돼요 (또는 파일을 직접 열었어요). 호스팅 주소에서 다른 영상으로 해보세요.' : '영상을 재생할 수 없어요.');
+    } }
+  });
+}
+function onReady(){
+  ready = true; buttons();
+  say(chart.notes.length ? `노트 ${chart.notes.length}개. ▶ 플레이를 누르세요.` : '● 채보 녹화를 누르고 노래에 맞춰 눌러보세요.');
+}
+function onStateChange(e){
+  if (e.data === 1) { started = true; if (!chart.title) chart.title = (player.getVideoData?.().title || '') }
+  if (e.data === 0 && mode !== 'idle') finish();
+}
+
+function now(){   // getCurrentTime은 갱신이 드문 편이라 사이를 보간
+  const raw = player.getCurrentTime() * 1000, p = performance.now();
+  if (player.getPlayerState() !== 1) { anchorT = raw; anchorP = p; return raw - offset() }
+  const est = anchorT + (p - anchorP);
+  if (raw !== lastRaw) {
+    lastRaw = raw;
+    const d = raw - est;
+    anchorT = Math.abs(d) > 150 ? raw : est + d * 0.1; anchorP = p;
+  }
+  return anchorT + (p - anchorP) - offset();
+}
+
+function buttons(){
+  const busy = mode !== 'idle';
+  $('rec').disabled = !ready || busy;
+  $('play').disabled = !ready || busy || !chart.notes.length;
+  $('stop').disabled = !busy;
+  $('share').disabled = busy || !chart.notes.length;
+  $('load').disabled = busy;
+}
+function setMode(m){ mode = m; held = [null,null,null,null]; down = [0,0,0,0]; buttons() }
+
+function start(m){
+  if (m === 'rec' && chart.notes.length && !confirm('지금 채보를 지우고 새로 녹화할까요?')) return;
+  if (m === 'rec') chart.notes = [];
+  else live = chart.notes.map(n => ({ t:n[0], l:n[1], d:n[2], state:0 }));
+  score = combo = maxCombo = 0; counts = [0,0,0,0]; judge = ''; started = false;
+  setMode(m);
+  player.seekTo(0, true); player.playVideo();
+  anchorT = 0; anchorP = performance.now(); lastRaw = -1;
+  say(m === 'rec' ? '녹화 중: D F J K 또는 아래 라인을 터치. 길게 누르면 롱노트.' : '재생이 안 되면 영상을 한 번 눌러주세요.');
+}
+
+function finish(){
+  const m = mode;
+  if (m === 'idle') return;
+  if (m === 'rec') {
+    const t = now();
+    held.forEach(n => { if (n) closeNote(n, t) });
+    chart.notes.sort((a,b) => a[0]-b[0] || a[1]-b[1]);
+    store.set('draft', JSON.stringify(chart));
+  }
+  setMode('idle');
+  player.pauseVideo();
+  say(m === 'rec' ? `녹화 끝! 노트 ${chart.notes.length}개. 플레이해 보고 공유하세요.`
+    : `점수 ${points()} · 최대 콤보 ${maxCombo} · P ${counts[0]} / Gr ${counts[1]} / Gd ${counts[2]} / Miss ${counts[3]}`);
+}
+const points = () => live.length ? Math.round(score / live.length * 1000000) : 0;
+const closeNote = (n, t) => { const d = Math.round(t - n[0]); n[2] = d > 250 ? d : 0 };
+
+function hit(kind){
+  counts[kind]++;
+  score += [1, .7, .4, 0][kind];
+  combo = kind === 3 ? 0 : combo + 1;
+  maxCombo = Math.max(maxCombo, combo);
+  judge = ['PERFECT','GREAT','GOOD','MISS'][kind]; judgeAt = performance.now();
+}
+
+function press(l){
+  if (down[l]++) return;
+  if (mode === 'idle' || !started || player.getPlayerState() !== 1) return;
+  const t = now();
+  if (mode === 'rec') {
+    const n = [Math.max(0, Math.round(t)), l, 0];
+    chart.notes.push(n); held[l] = n;
+  } else {
+    const n = live.find(n => n.l === l && n.state === 0 && Math.abs(n.t - t) <= 150);
+    if (!n) return;
+    const e = Math.abs(n.t - t), kind = e <= 50 ? 0 : e <= 100 ? 1 : 2;
+    if (n.d) { n.state = 1; n.kind = kind; held[l] = n } else { n.state = 2; hit(kind) }
+  }
+}
+function release(l){
+  if (!down[l] || --down[l]) return;
+  const n = held[l]; held[l] = null;
+  if (!n) return;
+  if (mode === 'rec') closeNote(n, now());
+  else if (mode === 'play' && n.state === 1) { n.state = 2; hit(now() >= n.t + n.d - 150 ? n.kind : 3) }
+}
+
+addEventListener('keydown', e => {
+  const l = KEYS.indexOf(e.code);
+  if (l < 0 || e.repeat || e.target.id === 'url') return;
+  e.preventDefault(); press(l);
+});
+addEventListener('keyup', e => { const l = KEYS.indexOf(e.code); if (l >= 0 && e.target.id !== 'url') release(l) });
+
+const cv = $('cv'), ctx = cv.getContext('2d'), pointers = new Map();
+cv.addEventListener('pointerdown', e => {
+  e.preventDefault();
+  const r = cv.getBoundingClientRect();
+  const l = Math.min(3, Math.max(0, Math.floor((e.clientX - r.left) / r.width * 4)));
+  cv.setPointerCapture(e.pointerId);
+  pointers.set(e.pointerId, l); press(l);
+});
+for (const ev of ['pointerup','pointercancel','lostpointercapture'])
+  cv.addEventListener(ev, e => { const l = pointers.get(e.pointerId); if (l !== undefined) { pointers.delete(e.pointerId); release(l) } });
+
+// 영상을 클릭하면 키보드 입력이 플레이어로 넘어가서 다시 가져옴
+addEventListener('blur', () => setTimeout(() => {
+  if (document.activeElement?.tagName === 'IFRAME') { document.activeElement.blur(); window.focus() }
+}, 300));
+
+function draw(){
+  requestAnimationFrame(draw);
+  const w = cv.clientWidth, h = cv.clientHeight, dpr = devicePixelRatio || 1;
+  if (cv.width !== Math.round(w*dpr) || cv.height !== Math.round(h*dpr)) { cv.width = Math.round(w*dpr); cv.height = Math.round(h*dpr) }
+  ctx.setTransform(dpr,0,0,dpr,0,0);
+  ctx.clearRect(0,0,w,h);
+  const lw = w/4, line = h - 60, t = (ready && mode !== 'idle' && started) ? now() : -1e9;
+  const look = 2400 / +$('speed').value, y = ms => line - (ms - t) / look * line;
+
+  for (let i=0;i<4;i++){
+    ctx.fillStyle = down[i] ? COLORS[i] + '40' : (i%2 ? '#15172a' : '#121425');
+    ctx.fillRect(i*lw,0,lw,h);
+    ctx.fillStyle = '#666a90'; ctx.font = 'bold 18px system-ui'; ctx.textAlign = 'center';
+    ctx.fillText(NAMES[i], i*lw+lw/2, h-22);
+  }
+  ctx.fillStyle = '#fff'; ctx.fillRect(0,line-2,w,4);
+  const bar = (l, top, bottom, color) => { ctx.fillStyle = color; ctx.fillRect(l*lw+4, top, lw-8, bottom-top) };
+
+  if (mode === 'play') {
+    for (const n of live) {
+      if (n.state === 0 && t - n.t > 150) { n.state = 2; hit(3) }
+      if (n.state === 1 && t >= n.t + n.d) { n.state = 2; held[n.l] = null; hit(n.kind) }
+      if (n.state === 2) continue;
+      const head = n.state === 1 ? line : y(n.t), tail = y(n.t + n.d);
+      if (head < -20 || tail > h) continue;
+      if (n.d) bar(n.l, tail, head, COLORS[n.l] + '80');
+      bar(n.l, head-7, head+7, COLORS[n.l]);
+    }
+  } else if (mode === 'rec') {   // 녹화 중에는 누른 노트가 위로 올라감
+    for (let i = chart.notes.length-1; i >= 0; i--) {
+      const n = chart.notes[i], end = held[n[1]] === n ? t : n[0] + n[2];
+      const bottom = line - (t - n[0]) / look * line, top = line - (t - end) / look * line;
+      if (bottom > -20) bar(n[1], top-7, bottom+7, COLORS[n[1]]);
+    }
+  }
+
+  ctx.fillStyle = '#fff'; ctx.textAlign = 'center';
+  if (mode === 'play') {
+    ctx.font = 'bold 16px system-ui'; ctx.fillText(points().toLocaleString(), w/2, 24);
+    if (combo > 1) { ctx.font = 'bold 40px system-ui'; ctx.fillText(combo, w/2, h*.3) }
+    if (performance.now() - judgeAt < 500) { ctx.font = 'bold 22px system-ui'; ctx.fillText(judge, w/2, h*.42) }
+  }
+  if (mode === 'rec') { ctx.font = 'bold 14px system-ui'; ctx.fillText('● REC ' + chart.notes.length, w/2, 22) }
+}
+
+// ── 공유 링크: 채보 전체를 주소의 # 뒤에 압축해서 담음 ──
+const b64 = bytes => btoa(Array.from(bytes, b => String.fromCharCode(b)).join('')).replace(/\+/g,'-').replace(/\//g,'_').replace(/=+$/,'');
+const unb64 = s => Uint8Array.from(atob(s.replace(/-/g,'+').replace(/_/g,'/')), c => c.charCodeAt(0));
+const pipe = async (bytes, stream) => new Uint8Array(await new Response(new Blob([bytes]).stream().pipeThrough(stream)).arrayBuffer());
+
+async function encode(c){
+  let prev = 0;
+  const n = c.notes.map(([t,l,d]) => { const s = [(t-prev).toString(36), l, d ? d.toString(36) : ''].join('.'); prev = t; return s }).join(',');
+  const bytes = new TextEncoder().encode(JSON.stringify({ v:c.id, t:c.title, n }));
+  return window.CompressionStream ? 'z' + b64(await pipe(bytes, new CompressionStream('deflate-raw'))) : 'p' + b64(bytes);
+}
+async function decode(s){
+  let bytes = unb64(s.slice(1));
+  if (s[0] === 'z') bytes = await pipe(bytes, new DecompressionStream('deflate-raw'));
+  const o = JSON.parse(new TextDecoder().decode(bytes));
+  if (!/^[\w-]{11}$/.test(o.v)) throw new Error('bad id');
+  let t = 0;
+  const notes = o.n.split(',').map(x => {
+    const [dt,l,d] = x.split('.');
+    t += parseInt(dt,36);
+    const note = [t, +l, d ? parseInt(d,36) : 0];
+    if (!note.every(Number.isFinite) || ![0,1,2,3].includes(note[1])) throw new Error('bad note');
+    return note;
+  });
+  return { id:o.v, title:String(o.t || ''), notes };
+}
+
+$('load').onclick = () => {
+  const id = videoId($('url').value);
+  if (!id) return say('유튜브 링크를 확인해 주세요.');
+  if (id !== chart.id) {
+    let saved = null;
+    try { saved = JSON.parse(store.get('draft')) } catch {}
+    chart = saved?.id === id ? saved : { id, title:'', notes:[] };
+    history.replaceState(null, '', location.pathname);
+  }
+  say('불러오는 중...'); loadVideo(id);
+};
+$('rec').onclick = () => start('rec');
+$('play').onclick = () => start('play');
+$('stop').onclick = finish;
+$('share').onclick = async () => {
+  if (location.protocol === 'file:') return say('파일로 연 상태에서는 공유할 수 없어요. 먼저 호스팅에 올려주세요.');
+  const link = location.origin + location.pathname + '#c=' + await encode(chart);
+  try {
+    if (navigator.share) await navigator.share({ title: chart.title || '4키 리듬', url: link });
+    else { await navigator.clipboard.writeText(link); say('링크를 복사했어요!') }
+  } catch (e) { if (e.name !== 'AbortError') prompt('이 링크를 복사하세요', link) }
+};
+document.querySelectorAll('button').forEach(b => b.addEventListener('click', () => b.blur()));
+
+$('offset').value = store.get('offset') || 0;
+$('speed').value = store.get('speed') || 1.8;
+const showOffset = () => $('offv').textContent = offset() + 'ms';
+showOffset();
+$('offset').oninput = () => { showOffset(); store.set('offset', offset()) };
+$('speed').oninput = () => store.set('speed', $('speed').value);
+
+async function openShared(){
+  if (!location.hash.startsWith('#c=')) return;
+  try {
+    chart = await decode(location.hash.slice(3));
+    $('url').value = 'https://youtu.be/' + chart.id;
+    say(`"${chart.title || '공유 채보'}" 불러오는 중...`);
+    loadVideo(chart.id);
+  } catch { say('공유 링크가 손상됐어요.') }
+}
+addEventListener('hashchange', openShared);
+openShared();
+draw();
+</script>
+</body>
+</html>
